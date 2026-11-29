@@ -139,6 +139,10 @@ impl Repository {
     }
 
     pub fn export_revision(&self, rev: &str, destination: &Path) -> Result<()> {
+        if destination.exists() {
+            fs::remove_dir_all(destination)?;
+        }
+
         if is_worktree(rev) {
             return self.export_worktree(destination);
         }
@@ -168,11 +172,19 @@ impl Repository {
     }
 
     fn export_worktree(&self, destination: &Path) -> Result<()> {
+        if destination.exists() {
+            fs::remove_dir_all(destination)?;
+        }
         fs::create_dir_all(destination)?;
         // When --debug-dir is located inside the repository, the destination itself is
         // an untracked directory. Exclude its top-level workspace before enumerating the
         // worktree, otherwise old/ and new/ recursively copy one another.
-        let excluded_workspace = destination
+        let abs_dest = if destination.is_absolute() {
+            destination.to_path_buf()
+        } else {
+            self.root.join(destination)
+        };
+        let excluded_workspace = abs_dest
             .strip_prefix(&self.root)
             .ok()
             .and_then(|relative| relative.components().next())

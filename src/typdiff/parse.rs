@@ -13,7 +13,9 @@ pub fn parse(source: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut paragraph_buf = String::new();
 
-    for expr in markup.exprs() {
+    let exprs: Vec<_> = markup.exprs().collect();
+    for i in 0..exprs.len() {
+        let expr = &exprs[i];
         match expr {
             // ---- block-level elements ----
             Expr::Heading(h) => {
@@ -51,26 +53,26 @@ pub fn parse(source: &str) -> Vec<Block> {
             Expr::Raw(r) if r.block() => {
                 flush_paragraph(&mut paragraph_buf, &mut blocks);
                 blocks.push(Block::RawBlock {
-                    content: node_text(&expr),
+                    content: node_text(expr),
                 });
             }
             Expr::Equation(eq) if eq.block() => {
                 flush_paragraph(&mut paragraph_buf, &mut blocks);
                 blocks.push(Block::Equation {
                     block: true,
-                    content: node_text(&expr),
+                    content: node_text(expr),
                 });
             }
             Expr::Label(_) if paragraph_buf.trim().is_empty() => {
                 flush_paragraph(&mut paragraph_buf, &mut blocks);
                 blocks.push(Block::Paragraph {
-                    source_text: node_text(&expr),
+                    source_text: node_text(expr),
                 });
             }
 
             // ---- inline elements (accumulate into paragraph) ----
             Expr::Space(_) => {
-                let text = node_text(&expr);
+                let text = node_text(expr);
                 // Two consecutive Space nodes spanning a newline arise only when
                 // a comment was dropped between them (bare \n\n is always a
                 // Parbreak token, never two Space nodes). Reconstructing them
@@ -107,29 +109,36 @@ pub fn parse(source: &str) -> Vec<Block> {
             | Expr::Label(_)
             | Expr::Ref(_)
             | Expr::ContentBlock(_) => {
-                paragraph_buf.push_str(&node_text(&expr));
+                paragraph_buf.push_str(&node_text(expr));
             }
             // inline raw
             Expr::Raw(_) => {
-                paragraph_buf.push_str(&node_text(&expr));
+                paragraph_buf.push_str(&node_text(expr));
             }
             // inline equation
             Expr::Equation(_) => {
-                paragraph_buf.push_str(&node_text(&expr));
+                paragraph_buf.push_str(&node_text(expr));
             }
 
-            // ---- everything else: FuncCall, CodeBlock, etc. ----
-            // If we are mid-paragraph, keep the expression inline so it
-            // doesn't break the paragraph into fragments (e.g. #footnote[…]
-            // between sentences). Otherwise treat it as an atomic block.
+            // ---- everything else: FuncCall, CodeBlock, SetRule, ShowRule, etc. ----
             _ => {
-                if paragraph_buf.trim().is_empty() {
+                if is_statement_expr(expr) {
                     flush_paragraph(&mut paragraph_buf, &mut blocks);
                     blocks.push(Block::FuncCall {
-                        content: node_text(&expr),
+                        content: node_text(expr),
                     });
+                } else if paragraph_buf.trim().is_empty() {
+                    let next = exprs.get(i + 1);
+                    if followed_by_inline_content(next) {
+                        paragraph_buf.push_str(&node_text(expr));
+                    } else {
+                        flush_paragraph(&mut paragraph_buf, &mut blocks);
+                        blocks.push(Block::FuncCall {
+                            content: node_text(expr),
+                        });
+                    }
                 } else {
-                    paragraph_buf.push_str(&node_text(&expr));
+                    paragraph_buf.push_str(&node_text(expr));
                 }
             }
         }
@@ -137,6 +146,70 @@ pub fn parse(source: &str) -> Vec<Block> {
 
     flush_paragraph(&mut paragraph_buf, &mut blocks);
     blocks
+}
+
+/// Returns true if the expression is a statement-level construct or a block-level
+/// function call that should always form its own standalone block.
+fn is_statement_expr(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::SetRule(_)
+        | Expr::ShowRule(_)
+        | Expr::ModuleImport(_)
+        | Expr::ModuleInclude(_)
+        | Expr::LetBinding(_) => true,
+        Expr::FuncCall(_) => is_block_level_funccall(expr),
+        _ => false,
+    }
+}
+
+/// Returns true if the next expression represents inline content continuing on the same line.
+fn followed_by_inline_content(next_expr: Option<&Expr<'_>>) -> bool {
+    match next_expr {
+        Some(Expr::Space(s)) => {
+            let text = s.to_untyped().clone().into_text();
+            !text.chars().any(is_newline)
+        }
+        Some(
+            Expr::Text(_)
+            | Expr::Linebreak(_)
+            | Expr::Escape(_)
+            | Expr::Shorthand(_)
+            | Expr::SmartQuote(_)
+            | Expr::Strong(_)
+            | Expr::Emph(_)
+            | Expr::Link(_)
+            | Expr::Label(_)
+            | Expr::Ref(_)
+            | Expr::Raw(_)
+            | Expr::Equation(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Returns true if the expression is a function call that typically forms
+/// its own block element (e.g. #figure, #table, #grid, #align, #block).
+fn is_block_level_funccall(expr: &Expr<'_>) -> bool {
+    if let Expr::FuncCall(fc) = expr {
+        if let Expr::Ident(id) = fc.callee() {
+            return matches!(
+                id.as_str(),
+                "figure"
+                    | "table"
+                    | "grid"
+                    | "block"
+                    | "box"
+                    | "align"
+                    | "pad"
+                    | "stack"
+                    | "place"
+                    | "columns"
+                    | "colbreak"
+                    | "pagebreak"
+            );
+        }
+    }
+    false
 }
 
 /// Extract the source text of a Markup body, trimming leading whitespace.
@@ -249,6 +322,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_figure_after_comment_without_blank_line() {
+        let input = "Uncertainties in model physics.\n//------------------\n#figure(\n  image(\"test.pdf\"),\n  caption: [Test],\n)<fig:test>\n";
+        let blocks = parse(input);
+        assert_eq!(blocks.len(), 3, "expected 3 blocks, got: {blocks:?}");
+        assert!(matches!(&blocks[0], Block::Paragraph { source_text } if source_text == "Uncertainties in model physics."));
+        assert!(matches!(&blocks[1], Block::FuncCall { content } if content.starts_with("#figure")));
+        assert!(matches!(&blocks[2], Block::Paragraph { source_text } if source_text == "<fig:test>"));
+    }
+
+    #[test]
     fn test_parse_markup_reference_split() {
         let text = "#[@foo]が段落の先頭にある場合、改行が挿入されないことを確認するテストです。\n";
         let blocks = parse(text);
@@ -256,6 +339,17 @@ mod tests {
         if let Block::Paragraph { source_text } = &blocks[0] {
             assert!(source_text.starts_with("#[@foo]"));
         }
+    }
+
+    #[test]
+    fn test_parse_figure_ref_at_paragraph_start() {
+        let text = "#set page(numbering: \"i\")\n#counter(page).update(1)\n\n#Figure(<fig:test>) shows the observation frequency.\n";
+        let blocks = parse(text);
+        assert_eq!(blocks.len(), 4, "blocks: {blocks:#?}");
+        assert!(matches!(&blocks[0], Block::FuncCall { content } if content.starts_with("#set page")));
+        assert!(matches!(&blocks[1], Block::FuncCall { content } if content.starts_with("#counter")));
+        assert!(matches!(&blocks[2], Block::Parbreak));
+        assert!(matches!(&blocks[3], Block::Paragraph { source_text } if source_text.starts_with("#Figure(<fig:test>) shows")));
     }
 
     #[test]
