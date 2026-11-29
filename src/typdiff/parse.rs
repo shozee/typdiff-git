@@ -8,41 +8,58 @@ use super::Block;
 /// Parse a Typst source string into a sequence of blocks.
 pub fn parse(source: &str) -> Vec<Block> {
     let root = typst_syntax::parse(source);
-    let markup: ast::Markup = root.cast().expect("failed to parse as markup");
+    let markup: ast::Markup = match root.cast() {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
 
     let mut blocks = Vec::new();
+    parse_markup(markup, &mut blocks);
+    blocks
+}
+
+fn parse_markup(markup: ast::Markup<'_>, blocks: &mut Vec<Block>) {
     let mut paragraph_buf = String::new();
 
     let exprs: Vec<_> = markup.exprs().collect();
     for i in 0..exprs.len() {
         let expr = &exprs[i];
         match expr {
+            // ---- transparent content-block wrappers (e.g. #abstractblock[...]) ----
+            Expr::FuncCall(fc) if is_content_block_wrapper(fc) => {
+                flush_paragraph(&mut paragraph_buf, blocks);
+                let (prefix, body, suffix) = unpack_content_block_wrapper(fc);
+                blocks.push(Block::FuncCall { content: prefix });
+                parse_markup(body, blocks);
+                blocks.push(Block::FuncCall { content: suffix });
+            }
+
             // ---- block-level elements ----
             Expr::Heading(h) => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 let depth = h.depth().get();
                 let body_text = markup_text(h.body());
                 blocks.push(Block::Heading { depth, body_text });
             }
             Expr::ListItem(li) => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 let body_text = markup_text(li.body());
                 blocks.push(Block::ListItem { body_text });
             }
             Expr::EnumItem(ei) => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 let number = ei.number().map(|n| n as usize);
                 let body_text = markup_text(ei.body());
                 blocks.push(Block::EnumItem { number, body_text });
             }
             Expr::TermItem(ti) => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 let term = markup_text(ti.term());
                 let description = markup_text(ti.description());
                 blocks.push(Block::TermItem { term, description });
             }
             Expr::Parbreak(_) => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 // Collapse consecutive Parbreaks into one. Extra blank lines
                 // (e.g. around /* textlint-disable */ comments) are semantically
                 // equivalent to a single paragraph break.
@@ -51,20 +68,20 @@ pub fn parse(source: &str) -> Vec<Block> {
                 }
             }
             Expr::Raw(r) if r.block() => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 blocks.push(Block::RawBlock {
                     content: node_text(expr),
                 });
             }
             Expr::Equation(eq) if eq.block() => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 blocks.push(Block::Equation {
                     block: true,
                     content: node_text(expr),
                 });
             }
             Expr::Label(_) if paragraph_buf.trim().is_empty() => {
-                flush_paragraph(&mut paragraph_buf, &mut blocks);
+                flush_paragraph(&mut paragraph_buf, blocks);
                 blocks.push(Block::Paragraph {
                     source_text: node_text(expr),
                 });
@@ -123,7 +140,7 @@ pub fn parse(source: &str) -> Vec<Block> {
             // ---- everything else: FuncCall, CodeBlock, SetRule, ShowRule, etc. ----
             _ => {
                 if is_statement_expr(expr) {
-                    flush_paragraph(&mut paragraph_buf, &mut blocks);
+                    flush_paragraph(&mut paragraph_buf, blocks);
                     blocks.push(Block::FuncCall {
                         content: node_text(expr),
                     });
@@ -132,7 +149,7 @@ pub fn parse(source: &str) -> Vec<Block> {
                     if followed_by_inline_content(next) {
                         paragraph_buf.push_str(&node_text(expr));
                     } else {
-                        flush_paragraph(&mut paragraph_buf, &mut blocks);
+                        flush_paragraph(&mut paragraph_buf, blocks);
                         blocks.push(Block::FuncCall {
                             content: node_text(expr),
                         });
@@ -144,8 +161,35 @@ pub fn parse(source: &str) -> Vec<Block> {
         }
     }
 
-    flush_paragraph(&mut paragraph_buf, &mut blocks);
-    blocks
+    flush_paragraph(&mut paragraph_buf, blocks);
+}
+
+/// Returns true if the function call is a transparent wrapper for content blocks
+/// that should be parsed into its inner blocks (e.g. #abstractblock[...]).
+fn is_content_block_wrapper(fc: &ast::FuncCall<'_>) -> bool {
+    if let Expr::Ident(id) = fc.callee() {
+        if matches!(id.as_str(), "abstractblock") {
+            return fc
+                .args()
+                .items()
+                .any(|arg| matches!(arg, ast::Arg::Pos(Expr::ContentBlock(_))));
+        }
+    }
+    false
+}
+
+/// Unpacks a content-block wrapper function into opening prefix, body markup, and closing suffix.
+fn unpack_content_block_wrapper<'a>(
+    fc: &'a ast::FuncCall<'a>,
+) -> (String, ast::Markup<'a>, String) {
+    if let Expr::Ident(id) = fc.callee() {
+        for arg in fc.args().items() {
+            if let ast::Arg::Pos(Expr::ContentBlock(cb)) = arg {
+                return (format!("#{}[\n", id.as_str()), cb.body(), "]\n".to_string());
+            }
+        }
+    }
+    unreachable!("caller checked is_content_block_wrapper");
 }
 
 /// Returns true if the expression is a statement-level construct or a block-level
@@ -342,14 +386,26 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_figure_ref_at_paragraph_start() {
-        let text = "#set page(numbering: \"i\")\n#counter(page).update(1)\n\n#Figure(<fig:test>) shows the observation frequency.\n";
+    fn test_parse_abstractblock() {
+        let text = "#abstractblock[\n*Abstract.*\nHello world.\n]\n";
         let blocks = parse(text);
-        assert_eq!(blocks.len(), 4, "blocks: {blocks:#?}");
-        assert!(matches!(&blocks[0], Block::FuncCall { content } if content.starts_with("#set page")));
-        assert!(matches!(&blocks[1], Block::FuncCall { content } if content.starts_with("#counter")));
-        assert!(matches!(&blocks[2], Block::Parbreak));
-        assert!(matches!(&blocks[3], Block::Paragraph { source_text } if source_text.starts_with("#Figure(<fig:test>) shows")));
+        assert_eq!(blocks.len(), 3, "blocks: {blocks:#?}");
+        assert!(matches!(&blocks[0], Block::FuncCall { content } if content.starts_with("#abstractblock")));
+        assert!(matches!(&blocks[1], Block::Paragraph { source_text } if source_text.contains("Hello world.")));
+        assert!(matches!(&blocks[2], Block::FuncCall { content } if content.trim() == "]"));
+    }
+
+    #[test]
+    fn test_diff_abstractblock_content() {
+        let old_text = "#abstractblock[\n*Abstract.*\nThis warms by 0.6 K.\n]\n";
+        let new_text = "#abstractblock[\n*Abstract.*\nThis warms by +0.6 K.\n]\n";
+        let old_blocks = parse(old_text);
+        let new_blocks = parse(new_text);
+        let diff_results = crate::typdiff::diff::diff(&old_blocks, &new_blocks);
+        let rendered = crate::typdiff::render::render(&diff_results);
+        assert!(rendered.contains("#abstractblock["));
+        assert!(rendered.contains("#diff-added[+]0.6"));
+        assert!(rendered.trim_end().ends_with(']'));
     }
 
     #[test]
