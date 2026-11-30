@@ -163,7 +163,10 @@ fn classify_pairable(block: &Block) -> Option<(PairCategory, &str)> {
         Block::Equation { content, .. } => Some((PairCategory::Equation, content.as_str())),
         Block::RawBlock { content } => Some((PairCategory::RawBlock, content.as_str())),
         Block::FuncCall { content } => {
-            if is_boilerplate_funccall(content) || is_added_figure_wrapper(content) {
+            if is_boilerplate_funccall(content)
+                || is_added_figure_wrapper(content)
+                || is_wrapper_suffix(content)
+            {
                 return None;
             }
             let kind = funccall_kind(content);
@@ -926,6 +929,11 @@ fn is_added_figure_wrapper(content: &str) -> bool {
     content.trim_start().starts_with("#block(") && content.contains("[Added figure]")
 }
 
+fn is_wrapper_suffix(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed == "]" || trimmed == "],"
+}
+
 fn funccall_kind(content: &str) -> &'static str {
     let trimmed = content.trim_start();
     if trimmed.contains("table(") || trimmed.starts_with("#table") {
@@ -1477,7 +1485,10 @@ fn summarize_single_block(
             Some(("Code", normalize_excerpt(content, MAX_EXCERPT_CHARS), true))
         }
         Block::FuncCall { content } => {
-            if is_boilerplate_funccall(content) || is_added_figure_wrapper(content) {
+            if is_boilerplate_funccall(content)
+                || is_added_figure_wrapper(content)
+                || is_wrapper_suffix(content)
+            {
                 return None;
             }
             if tag == DiffTag::Deleted && content.trim_start().starts_with("#figure") {

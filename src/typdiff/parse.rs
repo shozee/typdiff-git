@@ -1,6 +1,6 @@
 use typst_syntax::{
     ast::{self, AstNode, Expr},
-    is_newline,
+    is_newline, SyntaxNode,
 };
 
 use super::Block;
@@ -165,31 +165,64 @@ fn parse_markup(markup: ast::Markup<'_>, blocks: &mut Vec<Block>) {
 }
 
 /// Returns true if the function call is a transparent wrapper for content blocks
-/// that should be parsed into its inner blocks (e.g. #abstractblock[...]).
+/// that should be parsed into its inner blocks (e.g. #abstractblock[...], #figure([...]), #align(...)[...]).
 fn is_content_block_wrapper(fc: &ast::FuncCall<'_>) -> bool {
     if let Expr::Ident(id) = fc.callee() {
-        if matches!(id.as_str(), "abstractblock") {
-            return fc
+        if matches!(id.as_str(), "abstractblock" | "figure" | "align") {
+            let pos_cb_count = fc
                 .args()
                 .items()
-                .any(|arg| matches!(arg, ast::Arg::Pos(Expr::ContentBlock(_))));
+                .filter(|arg| matches!(arg, ast::Arg::Pos(Expr::ContentBlock(_))))
+                .count();
+            return pos_cb_count == 1;
         }
     }
     false
+}
+
+fn find_node_offset(parent: &SyntaxNode, target: &SyntaxNode) -> Option<usize> {
+    if std::ptr::eq(parent, target) {
+        return Some(0);
+    }
+    let mut offset = 0;
+    for child in parent.children() {
+        if std::ptr::eq(child, target) {
+            return Some(offset);
+        }
+        if let Some(inner) = find_node_offset(child, target) {
+            return Some(offset + inner);
+        }
+        offset += child.len();
+    }
+    None
 }
 
 /// Unpacks a content-block wrapper function into opening prefix, body markup, and closing suffix.
 fn unpack_content_block_wrapper<'a>(
     fc: &'a ast::FuncCall<'a>,
 ) -> (String, ast::Markup<'a>, String) {
-    if let Expr::Ident(id) = fc.callee() {
-        for arg in fc.args().items() {
+    let cb = fc
+        .args()
+        .items()
+        .find_map(|arg| {
             if let ast::Arg::Pos(Expr::ContentBlock(cb)) = arg {
-                return (format!("#{}[\n", id.as_str()), cb.body(), "]\n".to_string());
+                Some(cb)
+            } else {
+                None
             }
-        }
-    }
-    unreachable!("caller checked is_content_block_wrapper");
+        })
+        .expect("caller checked is_content_block_wrapper");
+
+    let fc_text = node_text(&Expr::FuncCall(*fc));
+    let hash_offset = if fc_text.starts_with('#') { 1 } else { 0 };
+    let cb_offset = hash_offset + find_node_offset(fc.to_untyped(), cb.to_untyped())
+        .expect("cb is a descendant of fc");
+    let cb_len = cb.to_untyped().len();
+
+    let prefix = fc_text[..cb_offset + 1].to_string();
+    let suffix = fc_text[cb_offset + cb_len - 1..].to_string();
+
+    (prefix, cb.body(), suffix)
 }
 
 /// Returns true if the expression is a statement-level construct or a block-level
@@ -406,6 +439,60 @@ mod tests {
         assert!(rendered.contains("#abstractblock["));
         assert!(rendered.contains("#diff-added[+]0.6"));
         assert!(rendered.trim_end().ends_with(']'));
+    }
+
+    #[test]
+    fn test_diff_figure_content_block_with_table_and_note() {
+        let old_text = r#"#figure(
+  [
+    #set text(size: 10.5pt)
+    #table(
+      columns: 2,
+      [Version], [GSM1011C],
+    )
+    #v(-0.2em)
+    #align(left)[
+      #set text(size: 9pt)
+      _Note_. GSM1011C and GSM2003C are versions of GSM1011 and GSM2003, respectively, configured and improved for seasonal forecasting.
+    ]
+  ],
+  caption: [Comparison of major model components],
+)<tab:CPS3_spec_table>
+"#;
+
+        let new_text = r#"#figure(
+  [
+    #set text(size: 10.5pt)
+    #table(
+      columns: 2,
+      [Version], [GSM1011C],
+    )
+    #v(-0.2em)
+    #align(left)[
+      #set text(size: 9pt)
+      _Note_. GSM1011C and GSM2003C are improved versions of GSM1011 and GSM2003, respectively, for seasonal forecasting.
+    ]
+  ],
+  caption: [Comparison of major model components],
+)<tab:CPS3_spec_table>
+"#;
+
+        let old_blocks = parse(old_text);
+        let new_blocks = parse(new_text);
+        let diff_results = crate::typdiff::diff::diff(&old_blocks, &new_blocks);
+        let rendered = crate::typdiff::render::render(&diff_results);
+
+        assert!(rendered.contains("#figure("), "rendered should contain #figure(");
+        assert!(rendered.contains("#table("), "rendered should contain #table(");
+        assert!(
+            rendered.contains("#diff-added[improved ]"),
+            "rendered should highlight added 'improved': {rendered}"
+        );
+        assert!(
+            rendered.contains("#diff-deleted[ configured and improved]"),
+            "rendered should highlight deleted 'configured and improved': {rendered}"
+        );
+        assert!(rendered.contains("<tab:CPS3_spec_table>"), "rendered should retain label");
     }
 
     #[test]
